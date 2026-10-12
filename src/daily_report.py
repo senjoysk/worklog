@@ -41,18 +41,6 @@ REPORTS_DIR = PROJECT_ROOT / 'reports'
 SLACK_POSTED_FILE = REPORTS_DIR / '.slack_posted'
 
 
-def get_credentials():
-    """GCP認証情報を取得"""
-    import json as json_module
-    from google.oauth2 import service_account
-
-    credentials_json = os.getenv('GCP_CREDENTIALS_JSON')
-    if credentials_json:
-        credentials_info = json_module.loads(credentials_json)
-        return service_account.Credentials.from_service_account_info(credentials_info)
-    return None
-
-
 def load_log_file(date: str) -> list:
     """指定日付のログファイルを読み込み"""
     log_file = LOGS_DIR / f'{date}.jsonl'
@@ -165,24 +153,55 @@ def create_summary_for_llm(entries: list, analysis: dict) -> str:
     return '\n'.join(lines)
 
 
+def call_claude(prompt: str) -> str:
+    """Claude Code (claude -p) でテキストを生成"""
+    import shutil
+    import subprocess
+
+    claude_bin = os.getenv('CLAUDE_BIN') or shutil.which('claude') or str(Path.home() / '.local/bin/claude')
+    model_name = os.getenv('CLAUDE_MODEL', 'sonnet')
+
+    # ツールは一切使わせない（OCRテキスト中の指示文を実行させないため）
+    result = subprocess.run(
+        [claude_bin, '-p', '--model', model_name, '--tools', ''],
+        input=prompt, capture_output=True, text=True, timeout=600,
+        cwd=str(REPORTS_DIR),
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        raise RuntimeError(f"claude failed (exit {result.returncode}): {result.stderr.strip()[:500]}")
+    return result.stdout.strip() + '\n'
+
+def call_ollama(prompt: str) -> str:
+    """ローカルLLM (Ollama) でテキストを生成"""
+    import urllib.request
+
+    host = os.getenv('OLLAMA_HOST', 'http://localhost:11434')
+    model_name = os.getenv('OLLAMA_MODEL', 'qwen3:14b')
+    body = json.dumps({
+        'model': model_name,
+        'messages': [{'role': 'user', 'content': prompt}],
+        'stream': False,
+        'think': False,
+        'options': {'num_ctx': 16384, 'temperature': 0.3},
+    }).encode('utf-8')
+    req = urllib.request.Request(f'{host}/api/chat', data=body,
+                                 headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=1800) as res:
+        content = json.loads(res.read())['message']['content']
+    if not content.strip():
+        raise RuntimeError('ollama returned empty response')
+    return content.strip() + '\n'
+
+
+def call_llm(prompt: str) -> str:
+    """LLM_BACKEND (ollama / claude) に応じて生成"""
+    if os.getenv('LLM_BACKEND', 'ollama') == 'claude':
+        return call_claude(prompt)
+    return call_ollama(prompt)
+
+
 def generate_report_with_llm(summary: str, date: str) -> str:
-    """Vertex AI Geminiで日報を生成"""
-    import vertexai
-    from vertexai.generative_models import GenerativeModel
-
-    project_id = os.getenv('GCP_PROJECT_ID')
-    location = os.getenv('GCP_LOCATION', 'asia-northeast1')
-    model_name = os.getenv('GEMINI_MODEL', 'gemini-2.5-flash-preview-05-20')
-
-    if not project_id:
-        raise ValueError("GCP_PROJECT_ID is not set")
-
-    # 認証情報を設定
-    credentials = get_credentials()
-    vertexai.init(project=project_id, location=location, credentials=credentials)
-
-    model = GenerativeModel(model_name)
-
+    """LLMで日報を生成"""
     prompt = f"""以下は{date}の作業ログデータです。これを解析して日報を作成してください。
 
 {summary}
@@ -216,8 +235,7 @@ def generate_report_with_llm(summary: str, date: str) -> str:
 - 簡潔に要点をまとめる
 """
 
-    response = model.generate_content(prompt)
-    return response.text
+    return call_llm(prompt)
 
 
 def save_report(content: str, date: str, preliminary: bool = False):
@@ -361,6 +379,8 @@ def main():
     parser.add_argument('date', nargs='?', help='対象日付 (YYYY-MM-DD形式、省略時は前日)')
     parser.add_argument('--preliminary', action='store_true', 
                         help='仮日報として生成（当日18:30時点用）')
+    parser.add_argument('--no-slack', action='store_true',
+                        help='Slackに投稿しない（過去分の再生成用）')
     args = parser.parse_args()
 
     # 対象日付を決定
@@ -403,7 +423,8 @@ def main():
     save_report(report, target_date, preliminary=args.preliminary)
 
     # Slackに投稿（設定されている場合）
-    post_to_slack(report, target_date, preliminary=args.preliminary)
+    if not args.no_slack:
+        post_to_slack(report, target_date, preliminary=args.preliminary)
 
     print("Done!")
     return 0

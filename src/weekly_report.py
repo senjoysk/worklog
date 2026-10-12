@@ -34,18 +34,6 @@ REPORTS_DIR = PROJECT_ROOT / 'reports'
 SLACK_POSTED_FILE = REPORTS_DIR / '.slack_posted'
 
 
-def get_credentials():
-    """GCP認証情報を取得"""
-    import json as json_module
-    from google.oauth2 import service_account
-
-    credentials_json = os.getenv('GCP_CREDENTIALS_JSON')
-    if credentials_json:
-        credentials_info = json_module.loads(credentials_json)
-        return service_account.Credentials.from_service_account_info(credentials_info)
-    return None
-
-
 def get_week_dates(target_date: datetime) -> list:
     """対象日を含む週の月〜金の日付リストを取得"""
     # 月曜日を基準に計算
@@ -196,23 +184,55 @@ def create_weekly_summary_for_llm(week_logs: dict, analysis: dict) -> str:
     return '\n'.join(lines)
 
 
+def call_claude(prompt: str) -> str:
+    """Claude Code (claude -p) でテキストを生成"""
+    import shutil
+    import subprocess
+
+    claude_bin = os.getenv('CLAUDE_BIN') or shutil.which('claude') or str(Path.home() / '.local/bin/claude')
+    model_name = os.getenv('CLAUDE_MODEL', 'sonnet')
+
+    # ツールは一切使わせない（OCRテキスト中の指示文を実行させないため）
+    result = subprocess.run(
+        [claude_bin, '-p', '--model', model_name, '--tools', ''],
+        input=prompt, capture_output=True, text=True, timeout=600,
+        cwd=str(REPORTS_DIR),
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        raise RuntimeError(f"claude failed (exit {result.returncode}): {result.stderr.strip()[:500]}")
+    return result.stdout.strip() + '\n'
+
+def call_ollama(prompt: str) -> str:
+    """ローカルLLM (Ollama) でテキストを生成"""
+    import urllib.request
+
+    host = os.getenv('OLLAMA_HOST', 'http://localhost:11434')
+    model_name = os.getenv('OLLAMA_MODEL', 'qwen3:14b')
+    body = json.dumps({
+        'model': model_name,
+        'messages': [{'role': 'user', 'content': prompt}],
+        'stream': False,
+        'think': False,
+        'options': {'num_ctx': 16384, 'temperature': 0.3},
+    }).encode('utf-8')
+    req = urllib.request.Request(f'{host}/api/chat', data=body,
+                                 headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=1800) as res:
+        content = json.loads(res.read())['message']['content']
+    if not content.strip():
+        raise RuntimeError('ollama returned empty response')
+    return content.strip() + '\n'
+
+
+def call_llm(prompt: str) -> str:
+    """LLM_BACKEND (ollama / claude) に応じて生成"""
+    if os.getenv('LLM_BACKEND', 'ollama') == 'claude':
+        return call_claude(prompt)
+    return call_ollama(prompt)
+
+
 def generate_weekly_report_with_llm(summary: str, week_number: str, dates: list) -> str:
-    """Vertex AI Geminiで週報を生成"""
-    import vertexai
-    from vertexai.generative_models import GenerativeModel
-
-    project_id = os.getenv('GCP_PROJECT_ID')
-    location = os.getenv('GCP_LOCATION', 'asia-northeast1')
-    model_name = os.getenv('GEMINI_MODEL', 'gemini-2.5-flash-preview-05-20')
-
-    if not project_id:
-        raise ValueError("GCP_PROJECT_ID is not set")
-
-    credentials = get_credentials()
-    vertexai.init(project=project_id, location=location, credentials=credentials)
-
-    model = GenerativeModel(model_name)
-
+    """LLMで週報を生成"""
     date_range = f"{dates[0]} 〜 {dates[-1]}" if dates else week_number
 
     prompt = f"""以下は{date_range}の週間作業ログデータです。これを解析して週報を作成してください。
@@ -255,8 +275,7 @@ def generate_weekly_report_with_llm(summary: str, week_number: str, dates: list)
 - 金曜日のデータは18時時点の暫定データの可能性がある
 """
 
-    response = model.generate_content(prompt)
-    return response.text
+    return call_llm(prompt)
 
 
 def save_report(content: str, week_number: str):
@@ -379,8 +398,10 @@ def post_to_slack(content: str, week_number: str) -> bool:
 def main():
     """メイン処理"""
     # 対象日を取得（引数で指定も可能、デフォルトは今日）
-    if len(sys.argv) > 1:
-        target_date = datetime.strptime(sys.argv[1], '%Y-%m-%d')
+    args = [a for a in sys.argv[1:] if a != '--no-slack']
+    no_slack = '--no-slack' in sys.argv[1:]
+    if args:
+        target_date = datetime.strptime(args[0], '%Y-%m-%d')
     else:
         target_date = datetime.now()
 
@@ -416,7 +437,8 @@ def main():
     save_report(report, week_number)
 
     # Slackに投稿
-    post_to_slack(report, week_number)
+    if not no_slack:
+        post_to_slack(report, week_number)
 
     print("Done!")
     return 0
