@@ -48,9 +48,17 @@ echo "worklog-weekly をビルド中..."
 pyinstaller -y --onefile --name worklog-weekly --distpath dist --workpath build --specpath build src/weekly_report.py
 
 # 5. コード署名（画面収録権限維持のため）
-echo "コード署名中..."
-codesign --force --sign - --identifier "com.user.worklog" dist/worklog
-codesign --force --sign - --identifier "com.user.worklog.ocr" dist/ocr_tool
+# adhoc署名(-)だとビルドごとに識別子が変わり権限が外れるため、
+# キーチェーンの自己署名証明書で署名する（無ければadhocにフォールバック）
+SIGN_IDENTITY="${WORKLOG_SIGN_IDENTITY:-worklog-codesign}"
+if security find-identity -p codesigning | grep -q "\"$SIGN_IDENTITY\""; then
+    echo "コード署名中（$SIGN_IDENTITY）..."
+else
+    echo "警告: 証明書 $SIGN_IDENTITY が見つからないためadhoc署名します（再ビルドのたびに権限の再許可が必要）"
+    SIGN_IDENTITY="-"
+fi
+codesign --force --sign "$SIGN_IDENTITY" --identifier "com.user.worklog" dist/worklog
+codesign --force --sign "$SIGN_IDENTITY" --identifier "com.user.worklog.ocr" dist/ocr_tool
 
 echo ""
 echo "=== ビルド完了 ==="

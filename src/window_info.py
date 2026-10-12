@@ -25,13 +25,14 @@ class WindowInfo:
 
 def _get_frontmost_window_id(app_name: str, window_title: str) -> tuple:
     """
-    フロントモストウィンドウのCGWindowIDとboundsを取得
+    フロントモストウィンドウのCGWindowID・bounds・ウィンドウ名を取得
     
     CGWindowListは前面から背面の順で返されるため、
-    最初に見つかった十分なサイズのウィンドウを選択
+    最初に見つかった十分なサイズのウィンドウを選択。
+    ウィンドウ名(kCGWindowName)は画面収録権限だけで取得できる
     
     Returns:
-        tuple: (window_id, bounds) - boundsは {X, Y, Width, Height} の辞書
+        tuple: (window_id, bounds, name) - boundsは {X, Y, Width, Height} の辞書
     """
     MIN_SIZE = 100  # ツールバー等を除外するための最小サイズ
     
@@ -41,7 +42,7 @@ def _get_frontmost_window_id(app_name: str, window_title: str) -> tuple:
         window_list = CGWindowListCopyWindowInfo(options, kCGNullWindowID)
         
         if not window_list:
-            return None, None
+            return None, None, ''
         
         # 前面から順に探索し、十分なサイズのウィンドウを選択
         for window in window_list:
@@ -62,13 +63,14 @@ def _get_frontmost_window_id(app_name: str, window_title: str) -> tuple:
                 # 十分なサイズか確認（ツールバー等を除外）
                 if width >= MIN_SIZE and height >= MIN_SIZE:
                     window_id = window.get('kCGWindowNumber')
-                    return window_id, bounds_dict
+                    name = window.get('kCGWindowName') or ''
+                    return window_id, bounds_dict, name
         
-        return None, None
+        return None, None, ''
         
     except Exception as e:
         print(f"Error getting window ID: {e}")
-        return None, None
+        return None, None, ''
 
 
 def get_active_window_info() -> Optional[WindowInfo]:
@@ -113,7 +115,14 @@ def get_active_window_info() -> Optional[WindowInfo]:
         window_title = lines[1] if len(lines) > 1 else ''
 
         # ウィンドウIDとboundsを取得
-        window_id, window_bounds = _get_frontmost_window_id(app_name, window_title)
+        window_id, window_bounds, cg_window_name = _get_frontmost_window_id(app_name, window_title)
+
+        # System Events（アクセシビリティ権限が必要）で取れなければQuartzの値を使う
+        if not window_title:
+            window_title = cg_window_name
+        if not window_title and window_id is not None:
+            print(f"Warning: Could not get window title for {app_name} "
+                  "(check Screen Recording permission)")
 
         return WindowInfo(
             app_name=app_name,
