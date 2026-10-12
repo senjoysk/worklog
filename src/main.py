@@ -7,6 +7,7 @@ worklog - メインキャプチャスクリプト
 import os
 import sys
 import json
+import shutil
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -246,6 +247,44 @@ def append_log(data: dict):
         f.write(json_line + '\n')
 
 
+# 比較検証用: Vision OCRと並行してYomiTokuでも読み取る（10分に1回、バックグラウンド）
+YOMITOKU_BIN = Path(os.environ.get(
+    'WORKLOG_YOMITOKU_BIN',
+    str(Path.home() / 'Work/senjoysk/KindleCapture/yomitoku_env/bin/yomitoku')))
+YOMITOKU_INTERVAL_MINUTES = 10
+OCR_COMPARE_DIR = PROJECT_ROOT / 'logs' / 'ocr-compare'
+
+
+def queue_yomitoku_compare(screenshot_path: Path, log_entry: dict):
+    """スクリーンショットをYomiTokuにかけ、Visionの結果と並べて保存する（終わり次第画像は削除）"""
+    if not YOMITOKU_BIN.exists() or datetime.now().minute % YOMITOKU_INTERVAL_MINUTES != 0:
+        return
+    lock_dir = TMP_DIR / 'yomitoku.lock'
+    if lock_dir.exists():
+        return  # 前回分がまだ処理中
+    try:
+        stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        work_dir = OCR_COMPARE_DIR / stamp
+        input_dir = work_dir / 'input'
+        input_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(screenshot_path, input_dir / 'screenshot.png')
+        with open(work_dir / 'vision.json', 'w', encoding='utf-8') as f:
+            json.dump(log_entry, f, ensure_ascii=False)
+        script = (
+            'mkdir "$1" || exit 0; trap \'rm -rf "$1" "$2/input"\' EXIT; '
+            's=$(date +%s); "$3" "$2/input" -f md -o "$2/yomitoku" -d mps -l '
+            '|| "$3" "$2/input" -f md -o "$2/yomitoku" -d cpu -l; '
+            'echo $(( $(date +%s) - s )) > "$2/elapsed_seconds"'
+        )
+        subprocess.Popen(
+            ['/bin/sh', '-c', script, 'yomitoku', str(lock_dir), str(work_dir), str(YOMITOKU_BIN)],
+            stdout=open(work_dir / 'yomitoku.log', 'w'), stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    except Exception as e:
+        print(f"Warning: Could not queue YomiToku compare: {e}")
+
+
 def cleanup_temp_files():
     """一時ファイルを削除"""
     for file in TMP_DIR.glob('*.png'):
@@ -310,6 +349,9 @@ def main():
     }
 
     append_log(log_entry)
+
+    # 比較検証用のYomiToku OCR（非同期）
+    queue_yomitoku_compare(screenshot_path, log_entry)
 
     # 6. 一時ファイルを削除
     cleanup_temp_files()
