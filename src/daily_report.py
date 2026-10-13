@@ -550,7 +550,9 @@ def main():
     if not args.legacy:
         # 10分ごとのジョブで処理しきれていないブロック（日付の変わり目など）を先にまとめる
         import block_report
-        block_report.process_date(target_date)
+        # 一時的な通信エラーで失敗することがあるため、1回だけやり直す
+        if block_report.process_date(target_date):
+            block_report.process_date(target_date)
         block_summaries = load_block_summaries(target_date)
 
     # LLMで日報を生成
