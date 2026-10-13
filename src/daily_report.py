@@ -153,51 +153,24 @@ def create_summary_for_llm(entries: list, analysis: dict) -> str:
     return '\n'.join(lines)
 
 
-def call_claude(prompt: str) -> str:
+def call_claude(prompt: str, model: str = None) -> str:
     """Claude Code (claude -p) でテキストを生成"""
     import shutil
     import subprocess
 
     claude_bin = os.getenv('CLAUDE_BIN') or shutil.which('claude') or str(Path.home() / '.local/bin/claude')
-    model_name = os.getenv('CLAUDE_MODEL', 'sonnet')
+    model_name = model or os.getenv('CLAUDE_MODEL', 'sonnet')
 
     # ツールは一切使わせない（OCRテキスト中の指示文を実行させないため）
+    # ユーザーのCLAUDE.md等の設定も読ませない（通知指示などが出力に混ざるため）
     result = subprocess.run(
-        [claude_bin, '-p', '--model', model_name, '--tools', ''],
+        [claude_bin, '-p', '--model', model_name, '--tools', '', '--setting-sources', ''],
         input=prompt, capture_output=True, text=True, timeout=600,
         cwd=str(REPORTS_DIR),
     )
     if result.returncode != 0 or not result.stdout.strip():
         raise RuntimeError(f"claude failed (exit {result.returncode}): {result.stderr.strip()[:500]}")
     return result.stdout.strip() + '\n'
-
-def call_ollama(prompt: str) -> str:
-    """ローカルLLM (Ollama) でテキストを生成"""
-    import urllib.request
-
-    host = os.getenv('OLLAMA_HOST', 'http://localhost:11434')
-    model_name = os.getenv('OLLAMA_MODEL', 'qwen3:14b')
-    body = json.dumps({
-        'model': model_name,
-        'messages': [{'role': 'user', 'content': prompt}],
-        'stream': False,
-        'think': False,
-        'options': {'num_ctx': 16384, 'temperature': 0.3},
-    }).encode('utf-8')
-    req = urllib.request.Request(f'{host}/api/chat', data=body,
-                                 headers={'Content-Type': 'application/json'})
-    with urllib.request.urlopen(req, timeout=1800) as res:
-        content = json.loads(res.read())['message']['content']
-    if not content.strip():
-        raise RuntimeError('ollama returned empty response')
-    return content.strip() + '\n'
-
-
-def call_llm(prompt: str) -> str:
-    """LLM_BACKEND (ollama / claude) に応じて生成"""
-    if os.getenv('LLM_BACKEND', 'ollama') == 'claude':
-        return call_claude(prompt)
-    return call_ollama(prompt)
 
 
 def generate_report_with_llm(summary: str, date: str) -> str:
@@ -235,7 +208,170 @@ def generate_report_with_llm(summary: str, date: str) -> str:
 - 簡潔に要点をまとめる
 """
 
-    return call_llm(prompt)
+    return call_claude(prompt)
+
+
+BLOCKS_DIR = REPORTS_DIR / 'blocks'
+BLOCK_MINUTES = 10
+
+
+def load_block_summaries(date: str) -> list:
+    """10分ごとのまとめ (reports/blocks/<日付>/<HHMM>.md) を時刻順に読み込む"""
+    block_dir = BLOCKS_DIR / date
+    if not block_dir.exists():
+        return []
+    return [(p.stem, p.read_text(encoding='utf-8').strip()) for p in sorted(block_dir.glob('[0-9]' * 4 + '.md'))]
+
+
+def estimate_app_minutes(entries: list) -> dict:
+    """10分ブロックごとに、記録件数の比率でアプリに時間を配分する（記録間隔のばらつきを吸収）"""
+    blocks = defaultdict(lambda: defaultdict(int))
+    for entry in entries:
+        try:
+            ts = datetime.fromisoformat(entry['timestamp'])
+        except (KeyError, ValueError):
+            continue
+        key = (ts.hour, ts.minute // BLOCK_MINUTES)
+        blocks[key][entry.get('app') or 'Unknown'] += 1
+    minutes = defaultdict(float)
+    for apps in blocks.values():
+        total = sum(apps.values())
+        for app, count in apps.items():
+            minutes[app] += BLOCK_MINUTES * count / total
+    return {app: round(m) for app, m in minutes.items()}
+
+
+def format_minutes(minutes: int) -> str:
+    return f"{minutes // 60}時間{minutes % 60}分" if minutes >= 60 else f"{minutes}分"
+
+
+def call_claude_json(prompt: str, schema: dict, model: str = None, retries: int = 1) -> dict:
+    """Claude Code に JSON Schema どおりの出力をさせ、dictで返す（スキーマ違反はCLI側で再生成される）"""
+    import shutil
+    import subprocess
+
+    claude_bin = os.getenv('CLAUDE_BIN') or shutil.which('claude') or str(Path.home() / '.local/bin/claude')
+    model_name = model or os.getenv('CLAUDE_MODEL', 'sonnet')
+    last_error = ''
+    for _ in range(retries + 1):
+        result = subprocess.run(
+            [claude_bin, '-p', '--model', model_name, '--tools', '', '--setting-sources', '',
+             '--output-format', 'json', '--json-schema', json.dumps(schema, ensure_ascii=False)],
+            input=prompt, capture_output=True, text=True, timeout=600,
+            cwd=str(REPORTS_DIR),
+        )
+        try:
+            data = json.loads(result.stdout)
+            if not data.get('is_error') and isinstance(data.get('structured_output'), dict):
+                return data['structured_output']
+            last_error = str(data.get('result'))[:500]
+        except json.JSONDecodeError:
+            last_error = (result.stderr or result.stdout).strip()[:500]
+    raise RuntimeError(f"claude structured output failed: {last_error}")
+
+
+DAILY_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'activities': {
+            'type': 'array',
+            'items': {
+                'type': 'object',
+                'properties': {
+                    'name': {'type': 'string'},
+                    'blocks': {'type': 'array', 'items': {'type': 'string', 'pattern': '^[0-9]{4}$'}},
+                    'details': {'type': 'array', 'items': {'type': 'string'}},
+                },
+                'required': ['name', 'blocks', 'details'],
+            },
+        },
+        'knowledge': {'type': 'array', 'items': {'type': 'string'}},
+        'in_progress': {'type': 'array', 'items': {'type': 'string'}},
+    },
+    'required': ['activities', 'knowledge', 'in_progress'],
+}
+
+UNASSIGNED_NAME = 'その他（分類なし）'
+
+
+def assign_blocks(activities: list, block_keys: list) -> list:
+    """LLMの分類を検証し、各ブロックがちょうど1つの作業に属するようにする。
+    存在しないブロックは捨て、重複は最初の作業に残し、漏れは「その他」にまとめる"""
+    valid = set(block_keys)
+    used = set()
+    result = []
+    for act in activities:
+        blocks = []
+        for key in act.get('blocks', []):
+            if key in valid and key not in used:
+                used.add(key)
+                blocks.append(key)
+        if blocks:
+            result.append({**act, 'blocks': sorted(blocks)})
+    missing = [k for k in block_keys if k not in used]
+    if missing:
+        result.append({'name': UNASSIGNED_NAME, 'blocks': missing, 'details': []})
+    return result
+
+
+def format_block_ranges(keys: list) -> str:
+    """['0910','0920','1100'] → '09:10〜09:30, 11:00〜11:10'"""
+    def to_min(k):
+        return int(k[:2]) * 60 + int(k[2:])
+    def to_str(m):
+        return f'{m // 60:02d}:{m % 60:02d}'
+    ranges = []
+    for k in sorted(keys, key=to_min):
+        m = to_min(k)
+        if ranges and ranges[-1][1] == m:
+            ranges[-1][1] = m + BLOCK_MINUTES
+        else:
+            ranges.append([m, m + BLOCK_MINUTES])
+    return ', '.join(f'{to_str(a)}〜{to_str(b)}' for a, b in ranges)
+
+
+def generate_report_from_blocks(date: str, block_summaries: list, app_minutes: dict) -> str:
+    """10分ごとのまとめから日報を生成する。
+    LLMにはブロックの分類と文章だけを任せ、時間はブロック数からPythonで計算する"""
+    timeline = '\n\n'.join(f"## ブロック {key}（{key[:2]}:{key[2:]}〜10分）\n{text}" for key, text in block_summaries)
+    prompt = f"""以下は{date}の作業を10分ごとにまとめたものです（{len(block_summaries)}ブロック）。
+各ブロックの見出しの4桁の数字がブロックIDです。まとめに無い時間帯は、離席などで記録が無かった時間です。
+
+{timeline}
+
+---
+これをもとに日報の材料を作ってください。
+
+- activities: 作業ごとの分類
+    - name: 作業名（何のプロジェクト・用件か。同じ作業の続きは1つにまとめる）
+    - blocks: その作業に当たるブロックIDの配列。各ブロックは、その10分で最も時間を使った作業1つだけに入れる。すべてのブロックをどこかに入れる
+    - details: 何をして、何が決まった・できたかを1〜3項目（時間は書かない）
+- knowledge: 判断・気づき・学んだこと（なければ空配列）
+- in_progress: 終わっていないと思われるもの（なければ空配列）
+
+注意:
+- まとめに根拠のあることだけを書く。推測は明示する
+- Slack返信などのやり取り自体は、内容に意味があるもの以外は細かく書かない
+- 個人情報やセンシティブな情報は伏せる"""
+    data = call_claude_json(prompt, DAILY_SCHEMA)
+    activities = assign_blocks(data.get('activities', []), [k for k, _ in block_summaries])
+    activities.sort(key=lambda a: (a['name'] == UNASSIGNED_NAME, -len(a['blocks'])))
+
+    lines = [f'# {date} 日報', '', '## 作業内容']
+    for act in activities:
+        lines.append(f"- {act['name']} ({format_minutes(len(act['blocks']) * BLOCK_MINUTES)})")
+        lines.append(f"    - 時間帯: {format_block_ranges(act['blocks'])}")
+        lines += [f'    - {d}' for d in act.get('details', [])]
+    total = len(block_summaries) * BLOCK_MINUTES
+    lines += ['', f'記録のある時間: {format_minutes(total)}（{len(block_summaries)}ブロック）']
+    lines += ['', '## 得られた知見・メモ']
+    lines += [f'- {k}' for k in data.get('knowledge', [])] or ['- 特になし']
+    lines += ['', '## 作業中のもの']
+    lines += [f'- {k}' for k in data.get('in_progress', [])] or ['- 特になし']
+    lines += ['', '## 使用アプリ', '| アプリ名 | 使用時間 |', '|---------|---------|']
+    lines += [f"| {app} | {format_minutes(m)} |"
+              for app, m in sorted(app_minutes.items(), key=lambda x: -x[1]) if m >= 1]
+    return '\n'.join(lines) + '\n'
 
 
 def save_report(content: str, date: str, preliminary: bool = False):
@@ -379,6 +515,8 @@ def main():
     parser.add_argument('date', nargs='?', help='対象日付 (YYYY-MM-DD形式、省略時は前日)')
     parser.add_argument('--preliminary', action='store_true', 
                         help='仮日報として生成（当日18:30時点用）')
+    parser.add_argument('--legacy', action='store_true',
+                        help='10分ごとのまとめを使わず、従来のログ要約から生成する')
     parser.add_argument('--no-slack', action='store_true',
                         help='Slackに投稿しない（過去分の再生成用）')
     args = parser.parse_args()
@@ -408,12 +546,15 @@ def main():
     # ログを解析
     analysis = analyze_logs(entries)
 
-    # LLM用のサマリーを作成
-    summary = create_summary_for_llm(entries, analysis)
+    block_summaries = [] if args.legacy else load_block_summaries(target_date)
 
     # LLMで日報を生成
     try:
-        report = generate_report_with_llm(summary, target_date)
+        if block_summaries:
+            print(f"Using {len(block_summaries)} block summaries")
+            report = generate_report_from_blocks(target_date, block_summaries, estimate_app_minutes(entries))
+        else:
+            report = generate_report_with_llm(create_summary_for_llm(entries, analysis), target_date)
     except Exception as e:
         print(f"Error generating report: {e}")
         print("Skipping report generation (LLM unavailable)")

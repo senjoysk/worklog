@@ -202,34 +202,6 @@ def call_claude(prompt: str) -> str:
         raise RuntimeError(f"claude failed (exit {result.returncode}): {result.stderr.strip()[:500]}")
     return result.stdout.strip() + '\n'
 
-def call_ollama(prompt: str) -> str:
-    """ローカルLLM (Ollama) でテキストを生成"""
-    import urllib.request
-
-    host = os.getenv('OLLAMA_HOST', 'http://localhost:11434')
-    model_name = os.getenv('OLLAMA_MODEL', 'qwen3:14b')
-    body = json.dumps({
-        'model': model_name,
-        'messages': [{'role': 'user', 'content': prompt}],
-        'stream': False,
-        'think': False,
-        'options': {'num_ctx': 16384, 'temperature': 0.3},
-    }).encode('utf-8')
-    req = urllib.request.Request(f'{host}/api/chat', data=body,
-                                 headers={'Content-Type': 'application/json'})
-    with urllib.request.urlopen(req, timeout=1800) as res:
-        content = json.loads(res.read())['message']['content']
-    if not content.strip():
-        raise RuntimeError('ollama returned empty response')
-    return content.strip() + '\n'
-
-
-def call_llm(prompt: str) -> str:
-    """LLM_BACKEND (ollama / claude) に応じて生成"""
-    if os.getenv('LLM_BACKEND', 'ollama') == 'claude':
-        return call_claude(prompt)
-    return call_ollama(prompt)
-
 
 def generate_weekly_report_with_llm(summary: str, week_number: str, dates: list) -> str:
     """LLMで週報を生成"""
@@ -275,7 +247,7 @@ def generate_weekly_report_with_llm(summary: str, week_number: str, dates: list)
 - 金曜日のデータは18時時点の暫定データの可能性がある
 """
 
-    return call_llm(prompt)
+    return call_claude(prompt)
 
 
 def save_report(content: str, week_number: str):
