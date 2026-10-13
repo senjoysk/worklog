@@ -30,6 +30,10 @@ pip install -q pyinstaller
 echo "ビルドディレクトリを準備中..."
 mkdir -p dist build
 
+# 画面収録の権限が要るのは worklog と ocr_tool だけ。
+# 再ビルドすると権限の再許可を求められることがあるため、
+# 引数 reports のときは日報・週報・まとめのバイナリだけを作り直す
+if [ "$1" != "reports" ]; then
 # 3. Swiftバイナリをビルド
 echo "ocr_tool をビルド中..."
 swiftc -O -o dist/ocr_tool src/ocr_tool.swift
@@ -37,12 +41,18 @@ swiftc -O -o dist/ocr_tool src/ocr_tool.swift
 # 4. Pythonバイナリをビルド
 echo "worklog をビルド中..."
 pyinstaller -y --onefile --name worklog --distpath dist --workpath build --specpath build --paths src --hidden-import window_info src/main.py
+fi
 
 echo "worklog-daily をビルド中..."
-pyinstaller -y --onefile --name worklog-daily --distpath dist --workpath build --specpath build src/daily_report.py
+pyinstaller -y --onefile --name worklog-daily --distpath dist --workpath build --specpath build --paths src --hidden-import block_report src/daily_report.py
 
+echo "worklog-block をビルド中..."
+pyinstaller -y --onefile --name worklog-block --distpath dist --workpath build --specpath build --paths src src/block_report.py
+
+if [ "$1" != "reports" ]; then
 echo "worklog-menubar をビルド中..."
 pyinstaller -y --onefile --windowed --name worklog-menubar --distpath dist --workpath build --specpath build src/menubar_app.py
+fi
 
 echo "worklog-weekly をビルド中..."
 pyinstaller -y --onefile --name worklog-weekly --distpath dist --workpath build --specpath build src/weekly_report.py
@@ -57,8 +67,12 @@ else
     echo "警告: 証明書 $SIGN_IDENTITY が見つからないためadhoc署名します（再ビルドのたびに権限の再許可が必要）"
     SIGN_IDENTITY="-"
 fi
+if [ "$1" != "reports" ]; then
 codesign --force --sign "$SIGN_IDENTITY" --identifier "com.user.worklog" dist/worklog
 codesign --force --sign "$SIGN_IDENTITY" --identifier "com.user.worklog.ocr" dist/ocr_tool
+echo ""
+echo "注意: 画面収録の許可を求められたら許可してください（logs/worklog.log で記録の再開を確認）"
+fi
 
 echo ""
 echo "=== ビルド完了 ==="

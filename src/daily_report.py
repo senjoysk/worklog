@@ -169,7 +169,7 @@ def call_claude(prompt: str, model: str = None) -> str:
         cwd=str(REPORTS_DIR),
     )
     if result.returncode != 0 or not result.stdout.strip():
-        raise RuntimeError(f"claude failed (exit {result.returncode}): {result.stderr.strip()[:500]}")
+        raise RuntimeError(f"claude failed (exit {result.returncode}): {(result.stderr or result.stdout).strip()[:500]}")
     return result.stdout.strip() + '\n'
 
 
@@ -546,7 +546,12 @@ def main():
     # ログを解析
     analysis = analyze_logs(entries)
 
-    block_summaries = [] if args.legacy else load_block_summaries(target_date)
+    block_summaries = []
+    if not args.legacy:
+        # 10分ごとのジョブで処理しきれていないブロック（日付の変わり目など）を先にまとめる
+        import block_report
+        block_report.process_date(target_date)
+        block_summaries = load_block_summaries(target_date)
 
     # LLMで日報を生成
     try:

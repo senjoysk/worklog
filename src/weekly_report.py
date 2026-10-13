@@ -199,7 +199,7 @@ def call_claude(prompt: str) -> str:
         cwd=str(REPORTS_DIR),
     )
     if result.returncode != 0 or not result.stdout.strip():
-        raise RuntimeError(f"claude failed (exit {result.returncode}): {result.stderr.strip()[:500]}")
+        raise RuntimeError(f"claude failed (exit {result.returncode}): {(result.stderr or result.stdout).strip()[:500]}")
     return result.stdout.strip() + '\n'
 
 

@@ -99,6 +99,37 @@ def process_block(date: str, key: str, entries: list, dry_run: bool) -> str:
     return 'done'
 
 
+def process_date(date: str, only: list = None, dry_run: bool = False) -> int:
+    """指定日の未処理ブロックをまとめる。失敗したブロック数を返す。
+    10分ごとのジョブと日報生成が同時に走らないようロックを取る"""
+    import fcntl
+
+    lock_path = dr.PROJECT_ROOT / 'tmp' / f'block_report.{date}.lock'
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        blocks = group_blocks(dr.load_log_file(date))
+        if only:
+            targets = [k for k in only if k in blocks]
+        else:
+            targets = [k for k in blocks if not (BLOCKS_DIR / date / f'{k}.md').exists()]
+        # 進行中のブロックは完了するまで処理しない
+        if date == datetime.now().strftime('%Y-%m-%d'):
+            current = block_key(datetime.now().isoformat())
+            targets = [k for k in targets if k != current]
+
+        print(f'{date}: {len(targets)} blocks to process')
+        failed = 0
+        for key in targets:
+            try:
+                result = process_block(date, key, blocks[key], dry_run)
+                print(f'  {key}: {result}')
+            except Exception as e:
+                failed += 1
+                print(f'  {key}: error {e}')
+        return failed
+
+
 def main():
     parser = argparse.ArgumentParser(description='10分ごとの作業まとめを生成する')
     parser.add_argument('date', nargs='?', help='対象日付 (YYYY-MM-DD、省略時は今日)')
@@ -108,26 +139,8 @@ def main():
     args = parser.parse_args()
 
     date = args.date or datetime.now().strftime('%Y-%m-%d')
-    blocks = group_blocks(dr.load_log_file(date))
-    if args.blocks:
-        targets = [k for k in args.blocks.split(',') if k in blocks]
-    else:
-        targets = [k for k in blocks if not (BLOCKS_DIR / date / f'{k}.md').exists()]
-    # 進行中のブロックは完了するまで処理しない
-    if date == datetime.now().strftime('%Y-%m-%d'):
-        current = block_key(datetime.now().isoformat())
-        targets = [k for k in targets if k != current]
-
-    print(f'{date}: {len(targets)} blocks to process')
-    failed = 0
-    for key in targets:
-        try:
-            result = process_block(date, key, blocks[key], args.dry_run)
-            print(f'  {key}: {result}')
-        except Exception as e:
-            failed += 1
-            print(f'  {key}: error {e}')
-    return 1 if failed else 0
+    only = args.blocks.split(',') if args.blocks else None
+    return 1 if process_date(date, only, args.dry_run) else 0
 
 
 if __name__ == '__main__':
