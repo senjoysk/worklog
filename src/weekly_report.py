@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """
 worklog - 週報生成スクリプト
-金曜18時に実行され、月〜金のログを解析してLLMで週報を生成する
+金曜18時に実行され、月〜金の日報（10分ごとのまとめから作ったもの）から週報を生成する
 """
 
 import os
 import sys
 import json
 import fcntl
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from collections import defaultdict
 
 from dotenv import load_dotenv
+
+import block_report
+import daily_report as dr
 
 
 def get_project_root() -> Path:
@@ -53,201 +57,152 @@ def get_week_number(target_date: datetime) -> str:
     return f"{iso_cal[0]}-W{iso_cal[1]:02d}"
 
 
-def load_log_file(date: str) -> list:
-    """指定日付のログファイルを読み込み"""
-    log_file = LOGS_DIR / f'{date}.jsonl'
+ACTIVITY_LINE = re.compile(r'^- (.+) \((?:(\d+)時間)?(\d+)分\)$')
 
-    if not log_file.exists():
+
+def parse_daily_activities(report: str) -> list:
+    """日報（block方式）の「作業内容」から作業名・時間・詳細を取り出す。
+    日報はPythonで整形しているので形式は固定されている"""
+    if '## 作業内容' not in report:
         return []
+    section = report.split('## 作業内容', 1)[1].split('\n## ', 1)[0]
+    activities = []
+    for line in section.split('\n'):
+        m = ACTIVITY_LINE.match(line)
+        if m:
+            activities.append({'name': m.group(1),
+                               'minutes': int(m.group(2) or 0) * 60 + int(m.group(3)),
+                               'details': []})
+        elif activities and line.startswith('    - ') and not line.startswith('    - 時間帯:'):
+            activities[-1]['details'].append(line[6:])
+    return activities
 
-    entries = []
-    with open(log_file, 'r', encoding='utf-8') as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                try:
-                    entries.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
 
-    return entries
+def load_daily_report(date: str) -> str:
+    """その日の日報を返す。block方式の日報が無ければ（金曜当日など）その場で作る（保存はしない）"""
+    path = REPORTS_DIR / f'{date}.md'
+    if path.exists() and '記録のある時間' in path.read_text(encoding='utf-8'):
+        return path.read_text(encoding='utf-8')
+    entries = dr.load_log_file(date)
+    if not entries:
+        return ''
+    if block_report.process_date(date):
+        block_report.process_date(date)
+    summaries = dr.load_block_summaries(date)
+    if not summaries:
+        return ''
+    return dr.generate_report_from_blocks(date, summaries, dr.estimate_app_minutes(entries))
 
 
-def load_week_logs(dates: list) -> dict:
-    """週の全ログを読み込み"""
-    week_logs = {}
+def section_text(report: str, heading: str) -> str:
+    if f'## {heading}' not in report:
+        return ''
+    return report.split(f'## {heading}', 1)[1].split('\n## ', 1)[0].strip()
+
+
+WEEKLY_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'themes': {
+            'type': 'array',
+            'items': {
+                'type': 'object',
+                'properties': {
+                    'name': {'type': 'string'},
+                    'items': {'type': 'array', 'items': {'type': 'string'}},
+                    'summary': {'type': 'array', 'items': {'type': 'string'}},
+                },
+                'required': ['name', 'items', 'summary'],
+            },
+        },
+        'daily_overview': {
+            'type': 'array',
+            'items': {
+                'type': 'object',
+                'properties': {'date': {'type': 'string'}, 'text': {'type': 'string'}},
+                'required': ['date', 'text'],
+            },
+        },
+        'learnings': {'type': 'array', 'items': {'type': 'string'}},
+        'reflection': {'type': 'array', 'items': {'type': 'string'}},
+        'next_week': {'type': 'array', 'items': {'type': 'string'}},
+    },
+    'required': ['themes', 'daily_overview', 'learnings', 'reflection', 'next_week'],
+}
+
+UNASSIGNED_NAME = 'その他（分類なし）'
+
+
+def generate_weekly_report(week_number: str, dates: list, dailies: dict, app_minutes: dict) -> str:
+    """日報から週報を作る。LLMには作業のテーマ分けと文章だけを任せ、時間はPythonで合計する"""
+    items = {}
+    blocks = []
     for date in dates:
-        entries = load_log_file(date)
-        if entries:
-            week_logs[date] = entries
-    return week_logs
+        report = dailies.get(date)
+        if not report:
+            continue
+        lines = [f'## {date}']
+        for i, act in enumerate(parse_daily_activities(report), 1):
+            item_id = f'{date[5:]}#{i}'
+            items[item_id] = act
+            lines.append(f"- [{item_id}] {act['name']} ({dr.format_minutes(act['minutes'])})")
+            lines += [f'    - {d}' for d in act['details']]
+        for heading in ('得られた知見・メモ', '作業中のもの'):
+            text = section_text(report, heading)
+            if text:
+                lines += [f'### {heading}', text]
+        blocks.append('\n'.join(lines))
 
+    date_range = f"{dates[0]} 〜 {dates[-1]}"
+    prompt = f"""以下は{date_range}の日報です。各作業の先頭の [ ] 内が作業IDです。
 
-def analyze_week_logs(week_logs: dict) -> dict:
-    """週のログを解析して統計情報を抽出"""
-    all_entries = []
-    daily_stats = {}
-
-    for date, entries in week_logs.items():
-        all_entries.extend(entries)
-
-        # 日ごとの統計
-        app_usage = defaultdict(int)
-        for entry in entries:
-            app = entry.get('app', 'Unknown')
-            app_usage[app] += 1
-
-        daily_stats[date] = {
-            'total_entries': len(entries),
-            'app_usage': dict(app_usage)
-        }
-
-    if not all_entries:
-        return {}
-
-    # 週全体のアプリ使用時間
-    app_usage = defaultdict(int)
-    app_windows = defaultdict(set)
-
-    for entry in all_entries:
-        app = entry.get('app', 'Unknown')
-        window = entry.get('window_title', '')
-        app_usage[app] += 1
-        if window:
-            app_windows[app].add(window)
-
-    return {
-        'total_entries': len(all_entries),
-        'app_usage': dict(app_usage),
-        'app_windows': {k: list(v) for k, v in app_windows.items()},
-        'daily_stats': daily_stats,
-        'dates': list(week_logs.keys())
-    }
-
-
-def create_weekly_summary_for_llm(week_logs: dict, analysis: dict) -> str:
-    """LLMに渡すための週次サマリーを作成"""
-    lines = []
-    lines.append("# 週間作業ログデータ\n")
-
-    # 基本情報
-    lines.append("## 記録概要")
-    lines.append(f"- 対象日: {', '.join(analysis.get('dates', []))}")
-    lines.append(f"- 総記録数: {analysis.get('total_entries', 0)}件（約{analysis.get('total_entries', 0)}分）\n")
-
-    # 日ごとの作業時間
-    lines.append("## 日ごとの作業時間")
-    for date, stats in analysis.get('daily_stats', {}).items():
-        minutes = stats.get('total_entries', 0)
-        hours = minutes // 60
-        mins = minutes % 60
-        lines.append(f"- {date}: {hours}時間{mins}分")
-
-    # 週全体のアプリ使用時間
-    lines.append("\n## 週全体のアプリ使用時間")
-    app_usage = analysis.get('app_usage', {})
-    sorted_apps = sorted(app_usage.items(), key=lambda x: x[1], reverse=True)
-    for app, minutes in sorted_apps[:10]:
-        hours = minutes // 60
-        mins = minutes % 60
-        if hours > 0:
-            lines.append(f"- {app}: {hours}時間{mins}分")
-        else:
-            lines.append(f"- {app}: {mins}分")
-
-    # 主なウィンドウタイトル
-    lines.append("\n## 作業内容の手がかり（ウィンドウタイトル）")
-    app_windows = analysis.get('app_windows', {})
-    for app in list(dict(sorted_apps[:5]).keys()):
-        windows = app_windows.get(app, [])
-        if windows:
-            lines.append(f"\n### {app}")
-            unique_windows = list(set(windows))[:15]
-            for window in unique_windows:
-                if window:
-                    lines.append(f"  - {window}")
-
-    # OCRテキストのサンプル（各日から抽出）
-    lines.append("\n## 画面内容サンプル（OCR抽出）")
-    for date, entries in week_logs.items():
-        if entries:
-            lines.append(f"\n### {date}")
-            samples = []
-            for entry in entries[::20]:  # 20件ごとにサンプリング
-                ocr = entry.get('ocr_text', '')
-                if ocr and len(ocr) > 50:
-                    sample = ocr[:300].replace('\n', ' ')
-                    samples.append(f"[{entry.get('app', '')}] {sample}")
-            for sample in samples[:3]:
-                lines.append(f"- {sample}...")
-
-    return '\n'.join(lines)
-
-
-def call_claude(prompt: str) -> str:
-    """Claude Code (claude -p) でテキストを生成"""
-    import shutil
-    import subprocess
-
-    claude_bin = os.getenv('CLAUDE_BIN') or shutil.which('claude') or str(Path.home() / '.local/bin/claude')
-    model_name = os.getenv('CLAUDE_MODEL', 'sonnet')
-
-    # ツールは一切使わせない（OCRテキスト中の指示文を実行させないため）
-    result = subprocess.run(
-        [claude_bin, '-p', '--model', model_name, '--tools', ''],
-        input=prompt, capture_output=True, text=True, timeout=600,
-        cwd=str(REPORTS_DIR),
-    )
-    if result.returncode != 0 or not result.stdout.strip():
-        raise RuntimeError(f"claude failed (exit {result.returncode}): {(result.stderr or result.stdout).strip()[:500]}")
-    return result.stdout.strip() + '\n'
-
-
-def generate_weekly_report_with_llm(summary: str, week_number: str, dates: list) -> str:
-    """LLMで週報を生成"""
-    date_range = f"{dates[0]} 〜 {dates[-1]}" if dates else week_number
-
-    prompt = f"""以下は{date_range}の週間作業ログデータです。これを解析して週報を作成してください。
-
-{summary}
+{chr(10).join(blocks)}
 
 ---
+これをもとに週報の材料を作ってください。
 
-以下の形式で週報を作成してください：
+- themes: 週を通した作業テーマ（プロジェクト・用件単位）
+    - name: テーマ名
+    - items: そのテーマに当たる作業IDの配列。各作業IDは1つのテーマだけに入れる。すべての作業IDをどこかに入れる
+    - summary: 今週何を進め、何が決まった・できたかを1〜4項目（時間は書かない）
+- daily_overview: 日ごとの主な作業を1〜2文で（date は YYYY-MM-DD）
+- learnings: 今週の判断・気づき・学んだこと
+- reflection: 振り返り（良かった点・改善点）
+- next_week: 作業中のもの・来週やるべきこと
 
-# {week_number} 週報（{date_range}）
-
-## 今週の作業サマリー
-（主要な作業を箇条書きで。合計時間も記載）
-例: - ○○プロジェクトの開発 (12h)
-    - △△の調査・設計 (5h)
-
-## 使用アプリ（週間）
-| アプリ名 | 使用時間 | 主な用途 |
-|---------|---------|---------|
-（使用時間が長い順に上位5件）
-
-## 日別の活動概要
-（各日の主な作業を1-2行で）
-
-## 学習・調査メモ
-（今週調べたこと、学んだこと、気づきなど。OCRテキストやウィンドウタイトルから推測）
-
-## 振り返り
-（今週の良かった点、改善すべき点、気づきなど）
-
-## 来週の準備事項
-（作業中のタスク、来週やるべきこと、土日で準備できることなど）
-
----
 注意:
-- 推測は明示する
-- 個人情報やセンシティブな情報は伏せる
-- 簡潔に要点をまとめる
-- 金曜日のデータは18時時点の暫定データの可能性がある
-"""
+- 日報に根拠のあることだけを書く。推測は明示する
+- 個人情報やセンシティブな情報は伏せる"""
+    data = dr.call_claude_json(prompt, WEEKLY_SCHEMA)
 
-    return call_claude(prompt)
+    used = set()
+    themes = []
+    for theme in data.get('themes', []):
+        ids = [i for i in theme.get('items', []) if i in items and i not in used]
+        used.update(ids)
+        if ids:
+            themes.append({**theme, 'minutes': sum(items[i]['minutes'] for i in ids)})
+    missing = [i for i in items if i not in used]
+    if missing:
+        themes.append({'name': UNASSIGNED_NAME, 'summary': [items[i]['name'] for i in missing],
+                       'minutes': sum(items[i]['minutes'] for i in missing)})
+    themes.sort(key=lambda t: (t['name'] == UNASSIGNED_NAME, -t['minutes']))
+
+    total = sum(a['minutes'] for a in items.values())
+    lines = [f'# {week_number} 週報（{date_range}）', '', '## 今週の作業サマリー']
+    for theme in themes:
+        lines.append(f"- {theme['name']} ({dr.format_minutes(theme['minutes'])})")
+        lines += [f'    - {x}' for x in theme.get('summary', [])]
+    lines += ['', f'記録のある時間: {dr.format_minutes(total)}（{len(dailies)}日分の日報から集計）']
+    lines += ['', '## 使用アプリ（週間）', '| アプリ名 | 使用時間 |', '|---------|---------|']
+    lines += [f'| {app} | {dr.format_minutes(round(m))} |'
+              for app, m in sorted(app_minutes.items(), key=lambda x: -x[1])[:10] if m >= 1]
+    lines += ['', '## 日別の活動概要']
+    lines += [f"- {d.get('date', '')}: {d.get('text', '')}" for d in data.get('daily_overview', [])]
+    for heading, key in (('学習・調査メモ', 'learnings'), ('振り返り', 'reflection'), ('来週の準備事項', 'next_week')):
+        lines += ['', f'## {heading}']
+        lines += [f'- {x}' for x in data.get(key, [])] or ['- 特になし']
+    return '\n'.join(lines) + '\n'
 
 
 def save_report(content: str, week_number: str):
@@ -383,24 +338,22 @@ def main():
     print(f"Generating weekly report for: {week_number}")
     print(f"Date range: {dates[0]} to {dates[-1]}")
 
-    # 週のログを読み込み
-    week_logs = load_week_logs(dates)
-    if not week_logs:
-        print(f"No log entries found for week {week_number}")
+    # 日報を読み込み（無い日はその場で作る）
+    dailies = {}
+    app_minutes = defaultdict(float)
+    for date in dates:
+        report = load_daily_report(date)
+        if report:
+            dailies[date] = report
+            for app, m in dr.estimate_app_minutes(dr.load_log_file(date)).items():
+                app_minutes[app] += m
+    if not dailies:
+        print(f"No daily reports for week {week_number}")
         return 1
+    print(f"Loaded daily reports for {len(dailies)} days")
 
-    total_entries = sum(len(entries) for entries in week_logs.values())
-    print(f"Loaded {total_entries} entries from {len(week_logs)} days")
-
-    # ログを解析
-    analysis = analyze_week_logs(week_logs)
-
-    # LLM用のサマリーを作成
-    summary = create_weekly_summary_for_llm(week_logs, analysis)
-
-    # LLMで週報を生成
     try:
-        report = generate_weekly_report_with_llm(summary, week_number, dates)
+        report = generate_weekly_report(week_number, dates, dailies, app_minutes)
     except Exception as e:
         print(f"Error generating report: {e}")
         return 1

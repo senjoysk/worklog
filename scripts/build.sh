@@ -55,7 +55,7 @@ pyinstaller -y --onefile --windowed --name worklog-menubar --distpath dist --wor
 fi
 
 echo "worklog-weekly をビルド中..."
-pyinstaller -y --onefile --name worklog-weekly --distpath dist --workpath build --specpath build src/weekly_report.py
+pyinstaller -y --onefile --name worklog-weekly --distpath dist --workpath build --specpath build --paths src --hidden-import block_report src/weekly_report.py
 
 # 5. コード署名（画面収録権限維持のため）
 # adhoc署名(-)だとビルドごとに識別子が変わり権限が外れるため、
