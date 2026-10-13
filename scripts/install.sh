@@ -23,10 +23,8 @@ mkdir -p "$LAUNCH_AGENTS_DIR"
 # 3. .envファイルの確認
 if [ ! -f "$PROJECT_DIR/.env" ]; then
     echo ""
-    echo "警告: .env ファイルが見つかりません"
-    echo ".env.example をコピーして設定してください:"
+    echo "注意: .env ファイルが見つかりません（Slack投稿する場合のみ必要）"
     echo "  cp $PROJECT_DIR/.env.example $PROJECT_DIR/.env"
-    echo "  # その後、GCP認証情報を設定"
     echo ""
 fi
 
