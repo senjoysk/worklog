@@ -40,7 +40,7 @@ swiftc -O -o dist/ocr_tool src/ocr_tool.swift
 
 # 4. Pythonバイナリをビルド
 echo "worklog をビルド中..."
-pyinstaller -y --onefile --name worklog --distpath dist --workpath build --specpath build --paths src --hidden-import window_info src/main.py
+pyinstaller -y --onefile --name worklog --distpath dist --workpath build --specpath build --paths src --hidden-import window_info --hidden-import redact src/main.py
 fi
 
 echo "worklog-daily をビルド中..."

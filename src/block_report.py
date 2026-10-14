@@ -44,7 +44,7 @@ def build_block_text(entries: list) -> str:
         app = entry.get('app') or 'Unknown'
         title = entry.get('window_title') or ''
         lines.append(f'### {time} {app}' + (f' | {title}' if title else ''))
-        if app in redact.DETAIL_HIDDEN_APPS:
+        if app in redact.DETAIL_HIDDEN_APPS or not (entry.get('ocr_text') or title):
             lines.append('（内容は記録対象外）')
             continue
         new_lines = []

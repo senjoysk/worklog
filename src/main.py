@@ -30,6 +30,7 @@ def get_project_root() -> Path:
 PROJECT_ROOT = get_project_root()
 sys.path.insert(0, str(PROJECT_ROOT / 'src'))
 
+from redact import is_secret_window
 from window_info import get_active_window_info, get_active_display_number, get_display_bounds, get_display_for_window
 
 
@@ -327,6 +328,19 @@ def main():
     else:
         display_number = get_active_display_number()
 
+
+    # 認証情報が写る画面（パスワード管理アプリ・.env など）は撮影もOCRもせず、利用時間だけ残す
+    if is_secret_window(app_name, window_title):
+        append_log({
+            'timestamp': datetime.now().isoformat(),
+            'app': app_name,
+            'window_title': '',
+            'display': display_number,
+            'ocr_text': '',
+            'secret': True,
+        })
+        print(f"[{datetime.now().isoformat()}] Capture skipped (secret window): {app_name}")
+        return 0
 
     # 3. スクリーンショットを撮影（ディスプレイ全体→ウィンドウ領域を切り取り）
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
